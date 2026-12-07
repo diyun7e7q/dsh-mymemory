@@ -8,8 +8,9 @@ function setup(t){
   const s=new MemoryStore(join(dir,'m.sqlite'));const w=new WorkStore(s);
   const ctx=scopeContext(join(dir,'a'),'sess-a');const ctxB=scopeContext(join(dir,'a'),'sess-b');
   t.after(()=>{s.close();rmSync(dir,{recursive:true,force:true});});
-  const evidence=s.add({content:'本项目构建流程已通过测试验证',category:'experience',scope:'project',sourceType:'user_confirmed'},ctx);
-  return {s,w,ctx,ctxB,evidence};
+  const evidence=s.add({content:'本项目构建流程已通过测试验证',category:'experience',scope:'project',sourceType:'user_confirmed',sourceRef:{sessionId:'sess-a'}},ctx);
+  const evidenceB=s.add({content:'另一会话确认同构建流程再次通过',category:'experience',scope:'project',sourceType:'user_confirmed',sourceRef:{sessionId:'sess-b'}},ctxB);
+  return {s,w,ctx,ctxB,evidence,evidenceB};
 }
 function enabled(w,ctx,evidence){
   const d=w.proposeSkill({name:'mymemory-stage-flow',title:'构建流程',description:'修改本项目后检查构建',body:'先检查类型，再构建并跑测试。',evidenceIds:[evidence.id]},ctx);
@@ -30,10 +31,10 @@ test('新技能默认 candidate：同一会话重复成功不转正',t=>{
 });
 
 test('两个不同会话各自成功一次才转正为 verified',t=>{
-  const {w,ctx,ctxB,evidence}=setup(t);
+  const {w,ctx,ctxB,evidence,evidenceB}=setup(t);
   const active=enabled(w,ctx,evidence);
   w.recordUse({id:active.id,version:live(w,active.id,ctx),outcome:'success',evidenceIds:[evidence.id]},ctx);
-  w.recordUse({id:active.id,version:live(w,active.id,ctx),outcome:'success',evidenceIds:[evidence.id]},ctxB);
+  w.recordUse({id:active.id,version:live(w,active.id,ctx),outcome:'success',evidenceIds:[evidenceB.id]},ctxB);
   const after=w.get(active.id,ctx);
   assert.equal(after.verifiedCount,VERIFY_THRESHOLD);
   assert.equal(after.stage,'verified');

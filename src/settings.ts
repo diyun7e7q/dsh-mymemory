@@ -84,7 +84,8 @@ function optionalText(value:unknown, key:string) {
  */
 export function normalizeConfig(value:unknown) {
   const raw:Record<string,unknown> = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string,unknown> : {};
-  const out:{dataDir?:string;soulPath?:string;autoMode?:string;budgets?:Record<string,number>;extractionProvider?:string;extractionModel?:string} = {};
+  const out:{dataDir?:string;soulPath?:string;autoMode?:string;budgets?:Record<string,number>;extractionProvider?:string;extractionModel?:string;legacyPromptContext?:boolean} = {};
+  if(typeof raw.legacyPromptContext==='boolean')out.legacyPromptContext=raw.legacyPromptContext;
   const dataDir = optionalText(raw.dataDir, 'dataDir');
   if (dataDir) out.dataDir = dataDir;
   const soulPath = optionalText(raw.soulPath, 'soulPath');

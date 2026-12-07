@@ -4,14 +4,48 @@ DeepSeek Harness 的长期记忆插件。数据只有一个 SQLite 文件加两�
 
 写它的起因很具体：我用过的记忆方案都有同一个毛病——每一轮都往系统提示词开头塞一段新总结。前缀一变，缓存作废，省下的那点 token 还不够赔的。所以这里反着做：注入的东西小、位置固定、字节有硬上限。
 
-## 装
+## 0.4 无痕模式（推荐用独立 DSH 副本试跑）
+
+普通聊天不会追加 mymemory 的工具调用或运行时记忆卡；匹配内容只附在发给模型的请求副本里，不写入会话日志。记忆库、来源、冲突和技能依然可以在面板或 CLI 主动查看。模型仍然能看到并自然使用这些背景，也可能在回答里复述实际事实；这不是禁止模型输出的过滤器，也不是对模型服务商隐身。
+
+默认无痕模式需要一个可撤销的 DSH 主机适配。适配脚本只支持已验证的 `0.2.2-rc.5`，识别不到相同实现会拒绝修改；找不到适配器时不往普通会话偷偷降级注入，仍可主动管理记忆。建议在独立副本安装，而不是就地改正在用的 DSH。
 
 ```bash
-git clone https://github.com/diyun7e7q/dsh-mymemory.git
-npm install link:/absolute/path/to/dsh-mymemory
+git clone --branch dot/quiet-growth https://github.com/diyun7e7q/dsh-mymemory.git
+PLUGIN="$PWD/dsh-mymemory"
+HOST="$PWD/dsh-quiet-host"
+export DSH_HOME="$PWD/dsh-quiet-home"
+
+npm install --prefix "$HOST" @deepseek-ai/dsh@0.2.2-rc.5
+node "$PLUGIN/scripts/install-quiet-host.mjs" "$HOST"
+"$HOST/node_modules/.bin/dsh" plugin --profile web add "link:$PLUGIN"
+"$HOST/node_modules/.bin/dsh" web
 ```
 
-插件通过 `cordis.patch.yml` 注册，重启宿主后出现在插件列表里。需要 Node >= 24.9（直接跑 TS 源码靠 type stripping），以及一个提供 `llm` 服务的宿主。
+Node.js 需要 24.9+。Windows 可在 PowerShell 设 `$env:DSH_HOME`，用安装目录的 `node_modules/.bin/dsh.cmd` 执行相同子命令。撤销：停止 DSH，运行 `node scripts/install-quiet-host.mjs <DSH安装目录> --restore`；SQLite 和 Markdown 原件不改。想要旧行为时才显式写 `legacyPromptContext: true`，旧模式的运行时背景可能出现在日志。
+
+### 如何使用和成长
+
+- 稳定背景有独立的字节上限，关联回忆最多 3 条；问候不召回项目细节，「继续上次」只取当前项目的交接。读路径不访问网络、不调用模型；同一轮重用结果，更正、遗忘或其他连接对库的修改会使缓存失效。
+- 「记住：……」直接存储。「记忆更正：旧原文 → 新原文」与「忘掉：旧原文」只对当前可见、唯一能精确匹配的条目生效；没匹配时不猜，主动打开面板确认。遗忘不清理宿主已有的聊天、旧版本曾写出来的备份或模型服务商的数据。
+- 日常有价值内容才进入后台整理。同一会话重复不算独立证据。跨会话重复、可追溯的内容才会从候选转正；冲突不会在后台悄悄盖掉旧事实。技能从可核对的方法和验收证据起步，需要两个会话的证据才能自动启用；源事实被更正或删除，依赖它的技能不再有效。
+- 现有库不重建、不改格式。无痕模式不会自动注入旧版生成过的整份 `USER.md` 或 `STATE.md`，防止已过期的派生文本回流；原文件仍保留可管理。已有库若要切换，先用 CLI `backup` 命令另存备份，不要把备份混到日常对话里。
+
+### 验证
+
+```bash
+npm ci
+npm run typecheck
+npm test
+node scripts/smoke-quiet-dsh.mjs /path/to/dsh-quiet-host
+node scripts/benchmark-hotpath.mjs
+```
+
+烟雾测试以本地模拟模型跑三个真实 DSH 会话，检查匹配时模型收到一份背景、隔离和遗忘时收不到，以及磁盘会话日志没有放入背景。它不证明线上模型的首字延迟或语言表现；模型生成内容与主机界面仍会随版本变化。
+
+## 旧版机制与通用配置
+
+以下常驻块、面板和存储背景也供维护旧兼容模式参考；标注旧版的画像生成行为不是无痕模式的默认行为。
 
 ## 它记住什么
 
@@ -119,7 +153,7 @@ node scripts/benchmark.mjs
 ```bash
 npm run typecheck   # tsc --noEmit
 npm run build       # src/ → lib/
-npm test            # 128 个测试
+npm test            # 完整回归测试
 ```
 
 `lib/` 从 `src/` 生成，不要手改。无头管理界面在 `node lib/cli.js help`。

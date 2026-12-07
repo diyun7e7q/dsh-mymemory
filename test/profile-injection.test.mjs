@@ -9,7 +9,7 @@ test('profile survives an empty retrieval query',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'mymemory-profile-p0-'));
   let tool,provider;const handlers=new Map(),cleanup=[];
   const ctx={tools:{register(t){tool=t}},systemPrompt:{context(p){provider=p}},on(e,fn){handlers.set(e,fn)},effect(fn){cleanup.push(fn())}};
-  apply(ctx,{dataDir:dir});
+  apply(ctx,{dataDir:dir,legacyPromptContext:true});
   const agent={id:'p0',session:{id:'p0',header:{cwd:dir}}};
   try{
     handlers.get('session/event')(agent.session,{type:'user/message',seq:1,data:{source:{kind:'user'},content:[{type:'text',text:'记住：我是大三自动化专业的学生'}]}});

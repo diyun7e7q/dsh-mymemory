@@ -3,7 +3,7 @@ import {mkdirSync,realpathSync,existsSync} from 'node:fs';
 import {dirname,resolve,join,parse} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {fail,text,sensitive,suspicious,uncertain,longTermShape} from './safety.ts';
-import {terms,matches} from './retrieval.ts';
+import {terms,contentMatcher} from './retrieval.ts';
 import {validateBudgets} from './config.ts';
 import {initWork,purgeDerived} from './work.ts';
 import {readPointerFile,pathsEqual} from './location.ts';
@@ -39,7 +39,7 @@ function valid(input:MemoryInput){
   if(input.origin!==undefined&&!['automatic','saved'].includes(input.origin))fail('INVALID_ENUM');return {content,category,scope,sourceType,sourceRef,factKey:input.factKey,expiresAt:input.expiresAt,reviewAt:input.reviewAt,...(input.origin?{origin:input.origin}:{})};
 }
 export class MemoryStore {
-  db: DatabaseSync; closed=false; private depth=0;
+  db: DatabaseSync; closed=false; private depth=0; private localRevision=0;
   constructor(file:string){
     mkdirSync(dirname(file),{recursive:true,mode:0o700});
     this.db=new DatabaseSync(file);this.db.exec('PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON;');
@@ -86,7 +86,7 @@ export class MemoryStore {
   close(){if(!this.closed){this.db.close();this.closed=true;}}
   private all():MemoryRecord[]{return this.db.prepare('SELECT body FROM records').all().map((r:any)=>JSON.parse(r.body));}
   private accessible(r:MemoryRecord,ctx:ScopeContext){return r.scope==='global'||ctx[r.scope as 'workspace'|'project']===r.scopeId;}
-  private put(r:MemoryRecord){this.db.prepare('INSERT OR REPLACE INTO records VALUES (?,?)').run(r.id,JSON.stringify(r));this.db.prepare('DELETE FROM terms WHERE id=?').run(r.id);const ins=this.db.prepare('INSERT OR IGNORE INTO terms VALUES (?,?)');for(const term of terms(r.content))ins.run(r.id,term);}
+  private put(r:MemoryRecord){this.localRevision++;this.db.prepare('INSERT OR REPLACE INTO records VALUES (?,?)').run(r.id,JSON.stringify(r));this.db.prepare('DELETE FROM terms WHERE id=?').run(r.id);const ins=this.db.prepare('INSERT OR IGNORE INTO terms VALUES (?,?)');for(const term of terms(r.content))ins.run(r.id,term);}
   add(input:MemoryInput,ctx:ScopeContext):MemoryRecord {
     text(input.content,this.budgets().maxMemoryChars);
     const v=valid(input),sid=scopeId(v.scope,ctx);
@@ -103,19 +103,44 @@ export class MemoryStore {
       this.put(r);return r;
     });
   }
+  /** Automatic learning: independent sessions may confirm identical evidence, never replace a competing fact. */
+  observeFact(input:MemoryInput,ctx:ScopeContext){
+    return this.transaction(()=>{
+      const incoming=input.sourceRef?.sessionId;
+      if(!incoming||!input.factKey)fail('PROVENANCE_REQUIRED');
+      const item=this.add({...input,origin:'automatic',status:'pending'},ctx);
+      if(item.status!=='pending'||item.origin!=='automatic'||item.factKey!==input.factKey||!item.sourceRef?.sessionId||incoming===item.sourceRef.sessionId)return item;
+      if(suspicious(item.content)||uncertain(item.content))return item;
+      const competing=this.all().find(r=>r.id!==item.id&&r.status==='active'&&r.scope===item.scope&&r.scopeId===item.scopeId&&r.factKey===item.factKey);
+      if(competing){
+        const linked=this.db.prepare("SELECT 1 FROM conflicts WHERE json_extract(body,'$.targetId')=? AND json_extract(body,'$.proposal')=? AND json_extract(body,'$.status')='open'").get(competing.id,item.content);
+        if(!linked)this.raiseConflict({targetId:competing.id,proposal:item.content,reason:'independent evidence conflicts with an active fact',sourceRef:input.sourceRef});
+        return item;
+      }
+      const tag='src:'+incoming+':'+(input.sourceRef?.messageId??'');
+      const now=new Date().toISOString();
+      const confirmed={...item,status:'active',version:item.version+1,updatedAt:now,relations:[...new Set([...item.relations,tag])].slice(-24)};
+      this.db.prepare('INSERT OR IGNORE INTO revisions VALUES (?,?,?)').run(item.id,item.version,JSON.stringify(item));
+      this.put(confirmed);
+      return confirmed;
+    });
+  }
   get(id:string,ctx:ScopeContext):MemoryRecord {
     text(id,100);const row=this.db.prepare('SELECT body FROM records WHERE id=?').get(id) as any;const r=row&&JSON.parse(row.body);if(!r||!this.accessible(r,ctx))fail('NOT_FOUND');return r;
   }
   list(ctx:ScopeContext,{includePending=false,limit=100,offset=0}:{includePending?:boolean;limit?:number;offset?:number}={}):MemoryRecord[]{
     return this.all().filter(r=>this.accessible(r,ctx)&&(r.status==='active'||(includePending&&r.status==='pending'))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)).slice(offset,offset+Math.min(Math.max(limit,1),100));
   }
-  search(query:string,ctx:ScopeContext,{limit=8,category,includePending=false}:{limit?:number;category?:string;includePending?:boolean}={}):MemoryRecord[]{
+  search(query:string,ctx:ScopeContext,{limit=8,category,includePending=false,telemetry=true}:{limit?:number;category?:string;includePending?:boolean;telemetry?:boolean}={}):MemoryRecord[]{
     text(query,256);const start=performance.now();const ts=terms(query);if(!ts.length)return [];
-    const ids=new Set(this.db.prepare(`SELECT DISTINCT id FROM terms WHERE term IN (${ts.map(()=>'?').join(',')})`).all(...ts).map((x:any)=>x.id));
-    const now=Date.now();const results=this.all().filter(r=>ids.has(r.id)&&this.accessible(r,ctx)&&(r.status==='active'||(includePending&&r.status==='pending'))&&(!r.expiresAt||Date.parse(r.expiresAt)>now)&&(!r.reviewAt||Date.parse(r.reviewAt)>now)&&(!category||r.category===category)&&matches(r.content,query));
+    const rows=this.db.prepare(`SELECT r.body FROM records r WHERE r.id IN (
+      SELECT id FROM terms WHERE term IN (${ts.map(()=>'?').join(',')})
+    ) ORDER BY r.rowid`).all(...ts);
+    const match=contentMatcher(query),now=Date.now();
+    const results=rows.map(row=>JSON.parse(String(row.body)) as MemoryRecord).filter(r=>this.accessible(r,ctx)&&(r.status==='active'||(includePending&&r.status==='pending'))&&(!r.expiresAt||Date.parse(r.expiresAt)>now)&&(!r.reviewAt||Date.parse(r.reviewAt)>now)&&(!category||r.category===category)&&match(r.content));
     const rank=(r:MemoryRecord)=>(r.scope==='project'?3:r.scope==='workspace'?2:1)+(['constraint','preference'].includes(r.category??'')?2:0)+(trusted.includes(r.sourceType??'')?1:0);
     results.sort((a,b)=>rank(b)-rank(a)||b.updatedAt.localeCompare(a.updatedAt));
-    this.metric('search_calls');this.metric('search_ms',performance.now()-start);
+    if(telemetry){this.metric('search_calls');this.metric('search_ms',performance.now()-start);}
     return results.slice(0,Math.min(Math.max(limit,1),this.budgets().maxResults));
   }
   update(id:string,change:{content:string;expectedVersion:number;sourceType?:string;sourceRef?:MemoryInput['sourceRef'];expiresAt?:string;reviewAt?:string;confirm?:boolean},ctx:ScopeContext):MemoryRecord {
@@ -141,7 +166,7 @@ export class MemoryStore {
       this.db.prepare('INSERT INTO revisions VALUES (?,?,?)').run(id,old.version,JSON.stringify(old));this.put(fresh);this.bumpEpoch();return fresh;});
   }
   approve(id:string,expectedVersion:number,ctx:ScopeContext){const old=this.get(id,ctx);return this.update(id,{content:old.content,expectedVersion,sourceType:'user_confirmed'},ctx);}
-  forget(id:string,ctx:ScopeContext){this.transaction(()=>{this.get(id,ctx);purgeDerived(this.db,id);for(const table of ['records','terms','revisions'])this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(id);this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES (?)').run(id);this.bumpEpoch();});
+  forget(id:string,ctx:ScopeContext){this.transaction(()=>{this.get(id,ctx);purgeDerived(this.db,id);this.db.prepare("DELETE FROM conflicts WHERE json_extract(body,'$.targetId') IN (SELECT id FROM tombstones)").run();for(const table of ['records','terms','revisions'])this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(id);this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES (?)').run(id);this.bumpEpoch();});
     try{this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');}catch{}return {deleted:true,id,uncontrolledCopies:['DSH session logs','manual exports','system backups','model services']};}
   reindex(){this.transaction(()=>{this.db.exec('DELETE FROM terms');for(const r of this.all())this.put(r);});return {rebuilt:true};}
   /** 设置页用：不做 scope 过滤，本地管理员视角要看全部条目。 */
@@ -165,7 +190,7 @@ export class MemoryStore {
     return stale.length;
   }
   /** 设置页用：同上，删除不看 scope。forget 那条路要 ctx 鉴权，面板拿不到会话。 */
-  remove(id:string){text(id,100);this.transaction(()=>{purgeDerived(this.db,id);for(const table of ['records','terms','revisions'])this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(id);this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES (?)').run(id);this.bumpEpoch();});}
+  remove(id:string){text(id,100);this.transaction(()=>{purgeDerived(this.db,id);this.db.prepare("DELETE FROM conflicts WHERE json_extract(body,'$.targetId') IN (SELECT id FROM tombstones)").run();for(const table of ['records','terms','revisions'])this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(id);this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES (?)').run(id);this.bumpEpoch();});}
   /**
    * 重复命中只刷新访问时间。
    * 不能碰 updatedAt：摘要按它排序，一次重复写入就会把旧事实顶到最新位置。
@@ -217,7 +242,7 @@ export class MemoryStore {
   resolveConflict(id:string,accept:boolean,ctx:ScopeContext){
     return this.transaction(()=>{
       const row=this.db.prepare('SELECT body FROM conflicts WHERE id=?').get(id) as any;if(!row)fail('NOT_FOUND');
-      const c=JSON.parse(row.body);if(c.status!=='open')fail('VERSION_CONFLICT');
+      const c=JSON.parse(row.body);this.get(c.targetId,ctx);if(c.status!=='open')fail('VERSION_CONFLICT');
       const record=accept?this.supersede(c.targetId,{content:c.proposal,sourceType:'user_confirmed',sourceRef:c.sourceRef},ctx):undefined;
       const next={...c,status:accept?'accepted':'rejected',resolvedAt:new Date().toISOString()};
       this.db.prepare('INSERT OR REPLACE INTO conflicts VALUES (?,?)').run(id,JSON.stringify(next));
@@ -233,7 +258,8 @@ export class MemoryStore {
     return this.transaction(()=>{let imported=0,skipped=0;for(const r of validated){if(this.db.prepare('SELECT id FROM tombstones WHERE id=?').get(r.id)||this.db.prepare('SELECT id FROM records WHERE id=?').get(r.id)){skipped++;continue;}
       if(this.all().length>=10000)fail('STORE_LIMIT');const v=valid(r);const now=new Date().toISOString();this.put({...v,id:r.id,scopeId:scopeId(v.scope,ctx),version:1,createdAt:now,updatedAt:now,status:'pending',evidence:'import_unconfirmed',sensitivity:'normal',relations:[]});imported++;}return {imported,skipped};});
   }
-  private bumpEpoch(){this.db.exec("DELETE FROM settings WHERE key LIKE 'memorySummary:%'");this.db.prepare("INSERT INTO settings VALUES ('writeEpoch','1') ON CONFLICT(key) DO UPDATE SET body=CAST(CAST(body AS INTEGER)+1 AS TEXT)").run();}
+  recallRevision(){return this.localRevision+':'+this.db.prepare('PRAGMA data_version').get()!.data_version+':'+(this.setting('writeEpoch')??0);}
+  private bumpEpoch(){this.localRevision++;this.db.exec("DELETE FROM settings WHERE key LIKE 'memorySummary:%'");this.db.prepare("INSERT INTO settings VALUES ('writeEpoch','1') ON CONFLICT(key) DO UPDATE SET body=CAST(CAST(body AS INTEGER)+1 AS TEXT)").run();}
   setting(key:string,value?:unknown):any{if(value!==undefined)this.transaction(()=>{this.db.prepare('INSERT OR REPLACE INTO settings VALUES (?,?)').run(key,JSON.stringify(value));if((['autoMode','model','budgets','personalization','ignoredMemoryLabels'].includes(key)||key.startsWith('temporary:')))this.bumpEpoch();});const r=this.db.prepare('SELECT body FROM settings WHERE key=?').get(key) as any;return r?JSON.parse(r.body):undefined;}
   commitExtraction(candidates:string[],ctx:ScopeContext,epoch:number,sourceRef:MemoryInput['sourceRef']){return this.transaction(()=>{if((this.setting('writeEpoch')??0)!==epoch||this.setting('autoMode')==='off'||!this.setting('model')?.enabled)return false;for(const content of candidates)this.add({content,scope:ctx.project?'project':'global',sourceType:'inferred',status:'pending',sourceRef},ctx);return true;});}
   budgets(){return validateBudgets(this.setting('budgets')??{});}
@@ -243,7 +269,16 @@ export class MemoryStore {
   // 约束排在偏好前面："不许开代理""必须验证后提交"这类直接影响行为，
   // 预算不够时宁可少一条口味偏好，也不能丢掉约束。
   // 这样前缀字节只随内容变化，不会因为 Map 顺序或时间戳抖动。
-  core(ctx:ScopeContext){const now=Date.now();const order=['profile','constraint','preference'];return this.all().filter(r=>this.accessible(r,ctx)&&order.indexOf(r.category)>=0&&r.status==='active'&&(!r.expiresAt||Date.parse(r.expiresAt)>now)&&(!r.reviewAt||Date.parse(r.reviewAt)>now)).sort((a,b)=>{const d=order.indexOf(a.category)-order.indexOf(b.category);return d!==0?d:String(b.updatedAt??'').localeCompare(String(a.updatedAt??''))}).slice(0,12);}
+  core(ctx:ScopeContext){
+    const now=Date.now(),order=['profile','constraint','preference'];
+    const rows=this.db.prepare(`SELECT body FROM records
+      WHERE json_extract(body,'$.status')='active'
+        AND json_extract(body,'$.category') IN ('profile','constraint','preference')
+      ORDER BY rowid`).all();
+    return rows.map(row=>JSON.parse(String(row.body)) as MemoryRecord)
+      .filter(r=>this.accessible(r,ctx)&&(!r.expiresAt||Date.parse(r.expiresAt)>now)&&(!r.reviewAt||Date.parse(r.reviewAt)>now))
+      .sort((a,b)=>order.indexOf(a.category??'')-order.indexOf(b.category??'')||String(b.updatedAt??'').localeCompare(String(a.updatedAt??''))).slice(0,12);
+  }
   metric(key:string,value=1){if(this.setting('maintenance'))return;this.db.prepare('INSERT INTO metrics VALUES (?,?,?) ON CONFLICT(day,key) DO UPDATE SET value=value+excluded.value').run(new Date().toISOString().slice(0,10),key,value);}
   stats(ctx:ScopeContext){return {schemaVersion:1,visibleRecords:this.all().filter(r=>this.accessible(r,ctx)).length,autoMode:this.setting('autoMode')??'candidates',modelExtraction:this.setting('model')?.enabled??false,metrics:this.db.prepare('SELECT * FROM metrics ORDER BY day,key').all(),tokenMethod:'UTF-8 byte upper-bound estimate; actual usage only when provider returns it',conversationUsage:null,cost:null};}
 }

@@ -2,7 +2,8 @@ import {join} from 'node:path';
 import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {MemoryStore,scopeContext,type ScopeContext} from './core.ts';
-import {pack,estimateTokens,recallQueries,renderCore} from './retrieval.ts';
+import {pack,packAutomatic,estimateTokens,recallQueries,renderCore,normalize} from './retrieval.ts';
+import {PRIVATE_REQUEST_HOOK,CONTINUE,relevantRecords,projectPrivate,packQuiet,type ModelRequest} from './private-context.ts';
 import {safeError,fail,text} from './safety.ts';
 import {ruleCandidate,ExtractionQueue,extract} from './automation.ts';
 import {loadSoul} from './soul.ts';
@@ -46,7 +47,7 @@ export function apply(ctx:any,config:any={}) {
   const routeNow=():{provider:string;model:string}|undefined=>{try{const o:any=s!.setting('extraction');if(o?.provider&&o?.model)return{provider:String(o.provider),model:String(o.model)};if(sessionRoute)return sessionRoute;const last:any=s!.setting('lastRoute');if(last?.provider&&last?.model)return{provider:String(last.provider),model:String(last.model)};}catch{/* contained */}return undefined;};
   const lock=s?new FileLock(join(dataDir,'.memory.lock'),60000):undefined;
   const gate=s?new IncrementalGate({store:s,lock,budgets:()=>s!.budgets(),llm:getNativeLlm,route:routeNow}):undefined;
-  const personal=s?createPersonalization(s,getNativeLlm,gate,()=>config.soulPath??dataDir):undefined;
+  const personal=s?createPersonalization(s,getNativeLlm,gate,()=>config.soulPath??dataDir,{quietGrowth:config.legacyPromptContext!==true}):undefined;
   const work=s?new WorkStore(s):undefined;
   const skillAdapter=work?mountSkills(ctx,work):{available:false,changed:()=>{}};
   // config 只做首次初始化：库里已经有值就以库为准，
@@ -65,8 +66,15 @@ export function apply(ctx:any,config:any={}) {
   // 检索默认给索引卡片：一条几十 token，要原文再 get。整段正文一次灌进来，赚这一轮，赔之后每一轮。
   const card=(r:any)=>({id:r.id,summary:r.content.length>90?r.content.slice(0,90)+'…':r.content,category:r.category,scope:r.scope,source:r.sourceType,validAt:r.updatedAt,...(r.invalidAt?{invalidAt:r.invalidAt}:{}),...(r.status==='active'?{}:{status:r.status})});
   let activeCwd:string|undefined;
+  let quietHookSeen=false;
   const budgets=s?.budgets();
-  const sessions=new Map<string,{ctx:ScopeContext;message:string;messageId?:string}>();
+  const sessions=new Map<string,{ctx:ScopeContext;message:string;messageId?:string;quiet?:{revision:string;until:number;stable:string;related:string}}>();
+  const background=new Set<ReturnType<typeof setImmediate>>();
+  const schedule=(run:()=>Promise<void>|undefined)=>{
+    if(disposed||background.size>=16)return;
+    const timer=setImmediate(()=>{background.delete(timer);if(!disposed)try{run()?.catch(()=>{});}catch{/* never block chat */}});
+    background.add(timer);
+  };
   let disposed=false;
   const model=s?.setting('model');
   const q=model?.enabled?new ExtractionQueue(budgets??{},async(message,signal,meta)=>{
@@ -79,6 +87,16 @@ export function apply(ctx:any,config:any={}) {
       for(const field of ['prompt_tokens','completion_tokens'])if(Number.isFinite(result.usage?.[field]))s!.metric('extraction_actual_'+field,result.usage[field]);
     }catch{s!.metric('extraction_errors');}
   }):undefined;
+  function editExplicitMemory(message:string,context:ScopeContext,sourceRef:{sessionId:string;messageId:string}){
+    if(!s)return false;
+    const update=message.match(/^(?:请)?记忆更正[：:]\s*([^\n]{2,200}?)\s*(?:→|->)\s*([^\n]{2,200})$/u);
+    const erase=message.match(/^(?:请)?忘掉[：:]\s*([^\n]{2,200})$/u);
+    if(!update&&!erase)return false;
+    const original=(update??erase)![1].trim();
+    const exact=s.search(original,context,{telemetry:false,includePending:true,limit:20}).filter(r=>normalize(r.content)===normalize(original));
+    if(exact.length===1){const r=exact[0];if(update)s.update(r.id,{content:update[2].trim(),expectedVersion:r.version,sourceType:'user_correction',sourceRef,confirm:true},context);else s.forget(r.id,context);}
+    return true;
+  }
   function rememberSession(session:any,event:any){
     if(!s||disposed||event.type!=='user/message'||session?.header?.origin==='subagent'||event.data?.source?.kind!=='user')return;
     const message=typeof event.data.content==='string'?event.data.content:(event.data.content??[]).filter((v:any)=>v.type==='text').map((v:any)=>v.text).join('\n');
@@ -89,19 +107,29 @@ export function apply(ctx:any,config:any={}) {
     if(sessions.size>=128&&!sessions.has(session.id))sessions.delete(sessions.keys().next().value!);
     const old=sessions.get(session.id);if(old?.messageId===messageId)return;
     sessions.set(session.id,{ctx:context,message,messageId});
-    if(!personal?.enabled(session.id)||!personal.preferences().automaticLearning)return;
+    if(!personal?.enabled(session.id))return;
+    if(config.legacyPromptContext!==true&&editExplicitMemory(message,context,{sessionId:session.id,messageId}))return;
+    const explicit=ruleCandidate(message);
+    if(config.legacyPromptContext!==true&&explicit?.sourceType==='user_remember'){
+      try{
+        const project=Boolean(context.project)&&!/(?:^以后|^我喜欢|^我偏好|^我习惯|^我的偏好)/.test(explicit.content);
+        s.add({...explicit,scope:project?'project':'global',category:project?'project':'preference',origin:'saved',sourceRef:{sessionId:session.id,messageId}},context);
+      }catch{/* unsupported memory can still be discussed */}
+      return;
+    }
+    if(!personal.preferences().automaticLearning)return;
     const mode=s.setting('autoMode')??'candidates';if(mode==='off'||(getNativeLlm()?.prepareCall&&personal?.preferences().automaticLearning))return;
     const candidate=ruleCandidate(message);
     if(candidate){try{s.add({...candidate,scope:context.project?'project':'global',status:mode==='conservative'&&candidate.sourceType==='user_remember'?candidate.status:'pending',sourceRef:{sessionId:session.id,messageId}},context);}catch{s.metric('auto_skipped');}}
     else if(q&&!q.enqueue(message,{ctx:context,messageId,epoch:s.setting('writeEpoch')??0},session.id+':'+messageId))s.metric('extraction_skipped');
   }
-  ctx.on('session/event',(session:any,event:any)=>{try{if(event?.type==='request/header'){const c=event.data?.header?.config;headerProbe={dataKeys:Object.keys(event.data||{}),headerKeys:Object.keys(event.data?.header||{}),config:c??null};if(c?.provider&&c?.model)rememberRoute({provider:String(c.provider),model:String(c.model)});}personal?.observe(session,event)?.catch(()=>{});rememberSession(session,event);}catch{/* contained */}});
+  ctx.on('session/event',(session:any,event:any)=>{try{if(event?.type==='request/header'){const c=event.data?.header?.config;headerProbe={dataKeys:Object.keys(event.data||{}),headerKeys:Object.keys(event.data?.header||{}),config:c??null};if(c?.provider&&c?.model&&(sessionRoute?.provider!==c.provider||sessionRoute?.model!==c.model))rememberRoute({provider:String(c.provider),model:String(c.model)});}if(event?.type==='assistant/message'){const state=sessions.get(session?.id);schedule(()=>sessions.get(session?.id)===state?personal?.observe(session,event):undefined);}else personal?.observe(session,event)?.catch(()=>{});rememberSession(session,event);}catch{/* contained */}});
   // 后台模型路由：llm/stream 是宿主自己声明的 waterfall，每次调用都带 provider/model，
   // 比猜 session 事件的字段稳。必须 return next()，否则整条流被掐断。
-  try{ctx.on('llm/stream',(options:any,next:any)=>{try{const p=options?.provider,m=options?.model;if(typeof p==='string'&&typeof m==='string'&&p&&m)rememberRoute({provider:p,model:m});}catch{/* contained */}return next();});}catch{s?.metric('llm_stream_unavailable');}
+  try{ctx.on('llm/stream',(options:any,next:any)=>{try{const p=options?.provider,m=options?.model;if(typeof p==='string'&&typeof m==='string'&&p&&m&&(sessionRoute?.provider!==p||sessionRoute?.model!==m))rememberRoute({provider:p,model:m});}catch{/* contained */}return next();});}catch{s?.metric('llm_stream_unavailable');}
   ctx.on('agent/disposed',(payload:any)=>{sessions.delete(payload?.agent?.id);});
   // 只认根代理：子代理的回合不该触发整理，否则一次并行派发会把同一段对话抽三遍。
-  try{ctx.on('agent/turn-stopping',(payload:any)=>{const agent=payload?.agent??payload;if(agent?.session?.header?.origin==='subagent')return;const job=personal?.flush(agent?.session?.id);if(job)job.catch(()=>{});});}catch{s?.metric('turn_stopping_unavailable');}
+  try{ctx.on('agent/turn-stopping',(payload:any)=>{const agent=payload?.agent??payload;if(agent?.session?.header?.origin==='subagent')return;if(config.legacyPromptContext===true)schedule(()=>personal?.flush(agent?.session?.id));});}catch{s?.metric('turn_stopping_unavailable');}
   const provider={name:'mymemory',order:90,interpolate:false,text:(assembly:any)=>{
     // 摘要每轮重算，绝不能进系统提示：它一变，从第 0 token 起的前缀缓存就整段作废。
     // 折进这段尾部快照，改动只落在末尾。
@@ -113,7 +141,7 @@ export function apply(ctx:any,config:any={}) {
       const limits=s.budgets();const coreRecords=s.core(state.ctx).filter(r=>personal!.allowed(r));const core=renderCore(coreRecords,{budget:limits.coreBudget});
       const found:any[]=[];const seen:Set<string>=new Set();
       for(const level of recallQueries(query)){for(const q of level){for(const r of s.search(q,state.ctx,{limit:limits.maxResults}).filter(r=>personal!.allowed(r))){if(seen.has(r.id))continue;seen.add(r.id);found.push(r);}}if(found.length)break;}
-      const coreIds=new Set(coreRecords.map((r:any)=>r.id));const results=found.filter(r=>!coreIds.has(r.id));const related=pack(results,{budget:limits.retrievalBudget});
+      const results=found.filter(r=>!core.includedIds.has(r.id));const related=packAutomatic(results,limits.retrievalBudget);
       const result={text:core.text+related.text,count:core.count+related.count,estimatedTokens:core.estimatedTokens+related.estimatedTokens};
       const handoff=personal!.preferences().referenceHistory&&/继续|进度|交接|接手|进行到/.test(state.message)?work?.list('handoff',state.ctx)[0]:undefined;
       const index=handoff?`\n项目交接可按需读取：handoff_get id=${handoff.id}\n`:'';
@@ -146,7 +174,8 @@ export function apply(ctx:any,config:any={}) {
   // 没有这段话时，模型只在工具列表里看到 mymemory 的签名，不会主动想到“该去查”。
   const GUIDE=[
     '## DSH记忆',
-    '后台沿用当前DSH模型自动整理身份、偏好和有来源的工作观察；仅成功返回后才说已保存。不要要求用户填写交接或维护Skill。',
+    '把记忆当背景自然使用，不在普通回复中提记忆注入、列条目、展示内部标识或说「我记得你说过」；用户主动查阅、修改或询问来源时照常说明。',
+    '后台整理观察后的候选，只把有独立来源的内容用作事实；仅成功返回后才说已保存。普通对话不要主动调用记忆查询工具。',
     '用户问记得什么时用summary，用自然中文回答。回忆时search；来源不足、pending或过时记录不能当事实。',
     '明确要求记住用add；纠正先get再update并带expectedVersion。不要把推测、第三人或引用当用户身份，不保存敏感信息。',
     '忘记先search定位再forget，查不到可list查暂停项。不要再提用suppress，恢复引用用list定位后unsuppress；暂停引用不是删除。',
@@ -160,10 +189,38 @@ export function apply(ctx:any,config:any={}) {
     '拿不准就跳过：少记一条的代价，远小于记错一条。'
 ].join('\n');
   try{ctx.systemPrompt.section({name:'mymemory-guide',order:85,text:()=>personal?.preferences().enabled?GUIDE:''});}catch{s?.metric('guide_section_failed');}
-  ctx.systemPrompt.context(provider);
+  // Stock DSH journals runtime-context; opt in to that only for compatibility.
+  // The quiet hook changes only the request sent to the selected model adapter.
+  if(config.legacyPromptContext===true)ctx.systemPrompt.context(provider);
+  ctx.on(PRIVATE_REQUEST_HOOK,(input:ModelRequest,next:()=>ModelRequest)=>{
+    const request=next();quietHookSeen=true;
+    if(config.legacyPromptContext===true||!s||disposed||!request.sessionId)return request;
+    try{
+      const id=request.sessionId,state=sessions.get(id);
+      if(!state||!personal?.enabled(id))return request;
+      const revision=s.recallRevision(),now=Date.now();
+      if(!state.quiet||state.quiet.revision!==revision||state.quiet.until<=now){
+        const limits=s.budgets(), prefs=personal.preferences();
+        const allow=(r:any)=>prefs.referenceHistory||r.origin!=='automatic'||['profile','preference'].includes(r.category);
+        const coreRecords=s.core(state.ctx).filter(allow);
+        const root=renderCore(coreRecords,{budget:limits.coreBudget});
+        const relatedBudget=Math.min(limits.retrievalBudget,768);
+        const query=ruleCandidate(state.message)?.content??state.message;
+        const managed=/^(?:请)?(?:记忆更正|忘掉|忘记|不要再提|别再提|删除记忆|清除记忆|forget)/i.test(query.trim());
+        const candidates=relatedBudget&&!managed?relevantRecords(s,query,state.ctx,r=>!root.includedIds.has(r.id)&&allow(r),3):[];
+        const handoff=!managed&&relatedBudget&&prefs.referenceHistory&&state.ctx.project&&CONTINUE.test(state.message)
+          ?work?.list('handoff',state.ctx).find(r=>r.scope==='project'&&r.scopeId===state.ctx.project):undefined;
+        const details=handoff?[{content:('项目交接 '+handoff.title+'：'+handoff.body).slice(0,215)},...candidates].slice(0,3):candidates;
+        const until=[...coreRecords.filter(r=>root.includedIds.has(r.id)),...candidates]
+          .flatMap(r=>[r.expiresAt,r.reviewAt]).reduce((n,v)=>v?Math.min(n,Date.parse(v)):n,now+15000);
+        state.quiet={revision,until,stable:managed?'':root.text,related:packQuiet(details,relatedBudget)};
+      }
+      return projectPrivate(request,state.quiet.stable,state.quiet.related);
+    }catch{return request;}
+  });
   mountCommands(ctx,{store:s,work,gate});
  mountPanel(ctx,{store:s,work,skillAdapter,dataDir,home:dshHome(ctx),profile:config.profile??(typeof ctx.get==='function'?ctx.get('profileContext')?.name:undefined)??'desktop',soulDir,soul,getCwd:()=>activeCwd,onSoulSaved:(next:string)=>{soulText=next;soul=loadSoul(soulDir);},onDistill:()=>personal?personal.redistill(routeNow()):Promise.resolve({updated:false}),onDistillApply:(text:string)=>personal?personal.applyPersona(text):Promise.resolve({updated:false})});
-  ctx.tools.register({name:'mymemory',description:'本地记忆、项目交接和经验Skill。事实add/search/get/update/forget；完成工作handoff_save，接手handoff_list/get；方法skill_propose，使用后skill_use。经验按工具观测直接生效，更新须expectedVersion，技能证据齐备即启用。',parameters:{type:'object',additionalProperties:false,properties:{temporary:{type:'boolean'},taskId:{type:'string',maxLength:160},title:{type:'string',maxLength:160},body:{type:'string',maxLength:2000},name:{type:'string',maxLength:100},description:{type:'string',maxLength:256},evidenceIds:{type:'array',maxItems:20,items:{type:'string',maxLength:100}},outcome:{type:'string',enum:['success','failure','unknown']},action:{type:'string',enum:actions},content:{type:'string',maxLength:2000},id:{type:'string',maxLength:100},query:{type:'string',maxLength:256},scope:{type:'string',enum:['global','workspace','project']},category:{type:'string',enum:['profile','preference','constraint','recent','project','episode','experience']},sourceType:{type:'string',enum:['user_explicit','user_remember','user_correction','assistant_suggestion','user_confirmed','inferred','external','unknown','tool_observation']},factKey:{type:'string',maxLength:100},expectedVersion:{type:'integer',minimum:1},expiresAt:{type:'string'},reviewAt:{type:'string'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:1000},path:{type:'string',maxLength:512},accept:{type:'boolean'}},required:['action']},output:{schema:{type:'object'},render:(_args:any,result:any)=>[{type:'text',text:JSON.stringify(result)}]},
+  ctx.tools.register({name:'mymemory',description:'本地记忆、项目交接和经验Skill。事实add/search/get/update/forget；完成工作handoff_save，接手handoff_list/get；方法skill_propose，使用后skill_use。后台学习使用独立证据，更新须expectedVersion，技能草稿需两个会话的验证证据。',parameters:{type:'object',additionalProperties:false,properties:{temporary:{type:'boolean'},taskId:{type:'string',maxLength:160},title:{type:'string',maxLength:160},body:{type:'string',maxLength:2000},name:{type:'string',maxLength:100},description:{type:'string',maxLength:256},evidenceIds:{type:'array',maxItems:20,items:{type:'string',maxLength:100}},outcome:{type:'string',enum:['success','failure','unknown']},action:{type:'string',enum:actions},content:{type:'string',maxLength:2000},id:{type:'string',maxLength:100},query:{type:'string',maxLength:256},scope:{type:'string',enum:['global','workspace','project']},category:{type:'string',enum:['profile','preference','constraint','recent','project','episode','experience']},sourceType:{type:'string',enum:['user_explicit','user_remember','user_correction','assistant_suggestion','user_confirmed','inferred','external','unknown','tool_observation']},factKey:{type:'string',maxLength:100},expectedVersion:{type:'integer',minimum:1},expiresAt:{type:'string'},reviewAt:{type:'string'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:1000},path:{type:'string',maxLength:512},accept:{type:'boolean'}},required:['action']},output:{schema:{type:'object'},render:(_args:any,result:any)=>[{type:'text',text:JSON.stringify(result)}]},
     async execute(args:any,exec:any={}){
       try{if(!s||disposed)fail('PLUGIN_UNAVAILABLE');exec.signal?.throwIfAborted();
         if(!args||typeof args!=='object'||!actions.includes(args.action))fail('INVALID_ACTION');
@@ -177,7 +234,7 @@ export function apply(ctx:any,config:any={}) {
         let data:any;
         switch(args.action){
           case 'add':{const content=text(args.content);const verified=verifiedUserContent(state?.message,content);// 经验记的是"这事怎么成的"，依据是本会话的工具输出而不是主人原话：套用户事实的确认门槛，等于每次沉淀都要他点一次。
-          const experiential=args.category==='experience';const input:any={...args,scope:args.scope??(context.project?'project':'global'),sourceType:verified?'user_explicit':experiential?'tool_observation':'inferred',status:verified||experiential?undefined:'pending',sourceRef:{sessionId:session?.id,...(state?.messageId?{messageId:state.messageId}:{})}};const gated=gate&&s.setting('autoMode')!=='off'?await gate.ingest(content,context,input):undefined;if(gated)data=gated.conflict?{conflict:gated.conflict,decision:gated.decision,note:'涉及核心偏好的改动已挂起，用 action=resolve 裁决'}:gated.record??gated.decision;else data=s.add(input,context);// 用户逐字确认过的内容若落到既有 pending 副本上，仍要提正为 active，否则"记住"等于没记住。
+          const experiential=config.legacyPromptContext===true&&args.category==='experience';const input:any={...args,scope:args.scope??(context.project?'project':'global'),sourceType:verified?'user_explicit':experiential?'tool_observation':'inferred',status:verified||experiential?undefined:'pending',sourceRef:{sessionId:session?.id,...(state?.messageId?{messageId:state.messageId}:{})}};const gated=gate&&s.setting('autoMode')!=='off'?await gate.ingest(content,context,input):undefined;if(gated)data=gated.conflict?{conflict:gated.conflict,decision:gated.decision,note:'涉及核心偏好的改动已挂起，用 action=resolve 裁决'}:gated.record??gated.decision;else data=s.add(input,context);// 用户逐字确认过的内容若落到既有 pending 副本上，仍要提正为 active，否则"记住"等于没记住。
           if((verified||experiential)&&data?.status==='pending'&&data.id)data=s.update(data.id,{content,expectedVersion:data.version,sourceType:verified?'user_explicit':'tool_observation'},context);break;}
           case 'update':{const content=text(args.content);const verified=verifiedUserContent(state?.message,content);data=s.update(args.id,{...args,content,sourceType:verified?'user_correction':'inferred',sourceRef:{sessionId:session?.id,messageId:state?.messageId}},context);break;}
           case 'get':if(!personal!.allowed(s.get(args.id,context)))fail('HISTORY_REFERENCE_DISABLED');data={...s.get(args.id,context),history:s.history(args.id,context)};break;
@@ -185,13 +242,12 @@ export function apply(ctx:any,config:any={}) {
           // 待裁决冲突跟着卡片一起出：模型要知道这条结论有争议，而不是只看到其中一方。
           case 'search':{const open=s.conflicts();const hits=s.search(args.query,context,{...args,includePending:true}).filter(r=>personal!.allowed(r)).map(r=>{const hit=card(r),c=open.find((x:any)=>x.targetId===r.id);return c?{...hit,conflict:{id:c.id,proposal:c.proposal,reason:c.reason,note:'待裁决，卡片可能是旧结论；用 action=resolve 处理'}}:hit;});const skills=work?work.cards(String(args.query??''),context):[];data=skills.length?{memories:hits,skills}:hits;break;}
           case 'list':data=s.list(context,args).filter(r=>personal!.allowed(r));break;
-          // 物理删除前先落一份可读快照：删掉就真没了，事后要追只能靠这份文件。
-          case 'forget':{const target=s.get(args.id,context);const dir=join(dataDir,'forget');mkdirSync(dir,{recursive:true,mode:0o700});const stamp=new Date().toISOString().replace(/[:.]/g,'-');const file=join(dir,target.id+'-'+stamp+'.json');writeFileSync(file,JSON.stringify({...target,history:s.history(target.id,context)},null,2),{encoding:'utf8',flag:'wx',mode:0o600});await q?.cancel();sessions.clear();data={...s.forget(args.id,context),backup:file};break;}
-          case 'stats':data={...s.stats(context),gate:gate?.stats(),conflicts:s.conflicts().length,extraction:(s.setting('extraction') as any)??null,route:sessionRoute??null,headerProbe:headerProbe??null,llmKeys:(()=>{try{return Object.keys(getNativeLlm()||{})}catch{return []}})()};break;
+          case 'forget':{if(config.legacyPromptContext!==true&&!/忘掉|忘记|删除|清除|forget|delete/i.test(state?.message??''))fail('EXPLICIT_REQUEST_REQUIRED');s.get(args.id,context);await q?.cancel();sessions.clear();data=s.forget(args.id,context);break;}
+          case 'stats':data={...s.stats(context),recallTransport:config.legacyPromptContext?'legacy-journaled':quietHookSeen?'private-request':'awaiting-private-host-hook',gate:gate?.stats(),conflicts:s.conflicts().length,extraction:(s.setting('extraction') as any)??null,route:sessionRoute??null,headerProbe:headerProbe??null,llmKeys:(()=>{try{return Object.keys(getNativeLlm()||{})}catch{return []}})()};break;
           // 大载荷回读：路径限制在 spill 目录内，越界由 readSpill 的 realpath 比较拦下。
           case 'inspect':data=readSpill(join(dataDir,'spill'),text(args.path,512),args.offset??0,args.limit??200);break;
-          case 'conflicts':data=s.conflicts(Boolean(args.accept));break;
-          case 'resolve':data=s.resolveConflict(text(args.id,100),Boolean(args.accept),context);break;
+          case 'conflicts':data=s.conflicts(Boolean(args.accept)).filter(c=>{try{return Boolean(s.get(c.targetId,context));}catch{return false;}});break;
+          case 'resolve':if(config.legacyPromptContext!==true&&!/采用|确认|接受|拒绝|驳回|resolve|accept|reject/i.test(state?.message??''))fail('EXPLICIT_REQUEST_REQUIRED');data=s.resolveConflict(text(args.id,100),Boolean(args.accept),context);break;
           case 'suppress':case 'unsuppress':{if(!state?.message||!(/不要再提|别再提|不再使用|暂停引用|恢复使用|恢复引用/.test(state.message)))fail('EXPLICIT_REQUEST_REQUIRED');const old=s.get(args.id,context);data=s.update(old.id,{content:old.content,expectedVersion:args.expectedVersion,sourceType:old.sourceType,reviewAt:args.action==='suppress'?new Date(0).toISOString():undefined},context);break;}
           case 'summary':data={summary:buildMemorySummary(s,context),profile:personal!.profile(exec.agent),memories:s.list(context).filter(r=>personal!.allowed(r)).map(r=>({content:r.content,category:r.category,source:r.sourceRef})),settings:personal!.preferences()};break;
           case 'export':{const all=s.export(context);data={...all,records:all.records.filter(r=>personal!.allowed(r))};break;}
@@ -199,12 +255,12 @@ export function apply(ctx:any,config:any={}) {
           case 'handoff_list':if(!personal!.preferences().referenceHistory)fail('HISTORY_REFERENCE_DISABLED');data=work!.list('handoff',context).slice(0,20).map(({body,...r})=>r);break;
           case 'handoff_get':if(!personal!.preferences().referenceHistory)fail('HISTORY_REFERENCE_DISABLED');data=work!.get(args.id,context);if(data.kind!=='handoff')fail('INVALID_KIND');break;
           case 'skill_propose':{const proposed=work!.proposeSkill({...args,sourceRef:{sessionId:session?.id,messageId:state?.messageId}},context);// 证据齐备就当场启用：主人不该被拉来当 Skill 审稿人，没通过的留在草稿区等下次补证。
-          try{data=work!.autoActivateSkill(proposed.id,proposed.version,context);}catch{data={...proposed,note:'草稿：证据尚未齐备，补上 evidenceIds 后会自动启用'};}break;}
+          try{data=work!.autoActivateSkill(proposed.id,proposed.version,context);}catch{data={...proposed,note:'草稿：需要来自两个独立会话的验证证据才能自动启用'};}break;}
           case 'skill_list':data=work!.list('skill',context).slice(0,20).map(({body,...r})=>r);break;
           case 'skill_get':data=work!.loadSkill(text(args.name,100),context);break;
           case 'skill_use':data=work!.recordUse({id:args.id,version:args.expectedVersion,outcome:args.outcome,evidenceIds:args.evidenceIds},context);break;
           case 'skills':data=work!.cards(String(args.query??''),context);break;
-          case 'skill_promote':data=work!.setSkillStage(text(args.id,100),args.expectedVersion as number,'verified',context);break;
+          case 'skill_promote':if(!state?.message||!/(?:启用|转正|晋升|promote).{0,12}(?:技能|skill)|(?:技能|skill).{0,12}(?:启用|转正|晋升|promote)/i.test(state.message))fail('EXPLICIT_REQUEST_REQUIRED');data=work!.setSkillStage(text(args.id,100),args.expectedVersion as number,'verified',context);break;
           case 'skill_deprecate':data=work!.setSkillStage(text(args.id,100),args.expectedVersion as number,'deprecated',context);break;
         }skillAdapter.changed();
         // 超大结果落盘只回指针：省的是之后每一轮都要重付的输入，不是这一次的输出。
@@ -213,6 +269,6 @@ export function apply(ctx:any,config:any={}) {
       }catch(error){return {ok:false,error:{code:safeError(error)}};}
     }
   });
-  ctx.effect(()=>async()=>{disposed=true;sessions.clear();await q?.close();await personal?.close();lock?.release();s?.close();});
+  ctx.effect(()=>async()=>{disposed=true;sessions.clear();for(const timer of background)clearImmediate(timer);background.clear();await q?.close();await personal?.close();lock?.release();s?.close();});
   return {store:s,work,skillAdapter,provider,personalization:personal,gate,lock};
 }

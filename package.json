@@ -1,6 +1,6 @@
 {
   "name": "dsh-mymemory",
-  "version": "0.3.1",
+  "version": "0.4.0-rc.1",
   "private": true,
   "description": "Long-term memory for DeepSeek Harness: distills identity, preferences and project notes from ordinary conversations, then injects what matters.",
   "keywords": ["dsh", "deepseek-harness", "memory", "sqlite", "cordis-plugin"],
@@ -21,6 +21,7 @@
     "client.js",
     "lib",
     "cordis.patch.yml",
+    "scripts/install-quiet-host.mjs",
     "README.md",
     "LICENSE"
   ],
